@@ -1,4 +1,4 @@
-/* World Info Lens 1.0.2 — no dependencies, no changes to prompts or lorebooks. */
+/* World Info Lens 1.1.0 — no dependencies, no changes to prompts or lorebooks. */
 (() => {
     'use strict';
     const KEY = '__worldInfoLensV1';
@@ -16,6 +16,7 @@
         const { eventSource, eventTypes } = context;
         let entries = [], status = 'idle', capture = false, seen = false;
         let stamp = '', generationType = '';
+        const why = createKeywordTracker(context);
         const bar = document.createElement('div');
         bar.id = 'wil-toolbar';
         const button = document.createElement('button');
@@ -50,6 +51,13 @@
             details { border: 1px solid #8884; border-radius: 12px; margin-bottom: 9px; overflow-wrap: anywhere; }
             summary { cursor: pointer; padding: 14px; min-height: 48px; line-height: 1.5; }
             .title { font-weight: 650; }
+            .hits { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 5px; margin: 8px 0 0 17px; font-size: 12px; }
+            .hit { padding: 2px 9px; border: 1px solid #8886; border-radius: 99px; background: var(--bl-control, #8882); font-weight: 600; line-height: 1.5; }
+            .hit.second { border-style: dashed; }
+            .reason { opacity: .7; }
+            .where { margin: 0 0 10px; padding: 0; list-style: none; font-size: 13px; line-height: 1.6; }
+            .where b { font-weight: 650; }
+            .where span { opacity: .7; }
             .world { display: block; margin: 4px 0 0 17px; font-size: 12px; opacity: .7; }
             .content { border-top: 1px solid #8883; padding: 12px 14px; }
             .keys { font-size: 12px; opacity: .75; margin-bottom: 10px; }
@@ -95,8 +103,24 @@
                 const details = node('details');
                 const summary = node('summary');
                 summary.append(node('span', e.title, 'title'), node('span', `${e.world} · #${e.uid}${e.constant ? ' · 상시 활성' : ''}`, 'world'));
+                const { hits = [], note = '' } = e.why ?? {};
+                if (hits.length || note) {
+                    const row = node('span', undefined, 'hits');
+                    for (const h of hits) row.append(node('span', h.text, h.secondary ? 'hit second' : 'hit'));
+                    if (note) row.append(node('span', note, 'reason'));
+                    summary.append(row);
+                }
                 const content = node('div', undefined, 'content');
-                if (e.keys) content.append(node('div', `키워드: ${e.keys}`, 'keys'));
+                if (hits.length) {
+                    const where = node('ul', undefined, 'where');
+                    for (const h of hits) {
+                        const line = node('li');
+                        line.append(node('b', h.text), node('span', ` ← ${h.where}${h.regex ? ` · 정규식 ${h.regex}` : ''}${h.secondary ? ' · 보조 키워드' : ''}`));
+                        where.append(line);
+                    }
+                    content.append(where);
+                }
+                if (e.keys) content.append(node('div', `전체 키워드: ${e.keys}`, 'keys'));
                 content.append(node('pre', e.content || '(내용 없음)'));
                 details.append(summary, content);
                 list.append(details);
@@ -137,6 +161,7 @@
             if (dryRun) return;
             capture = true;
             entries = []; seen = false; stamp = ''; generationType = type;
+            why.reset();
             status = 'pending'; render();
         });
         on('WORLD_INFO_ACTIVATED', payload => {
@@ -151,6 +176,7 @@
                     world, uid, title: String(e.comment || (Array.isArray(e.key) ? e.key.join(', ') : e.key) || `항목 #${uid}`),
                     keys: Array.isArray(e.key) ? e.key.join(', ') : String(e.key ?? ''),
                     content: String(e.content ?? ''), constant: Boolean(e.constant),
+                    why: why.explain(e),
                 });
             }
             entries = [...unique.values()]; seen = true; status = 'done';
@@ -164,6 +190,8 @@
             stamp = new Date().toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' });
             render();
         });
+        on('WORLDINFO_FORCE_ACTIVATE', list => { if (capture) why.forced(list); });
+        on('WORLDINFO_SCAN_DONE', async args => { if (capture) await why.scanned(args); });
         function finish(stopped) {
             if (!capture) return;
             capture = false;
@@ -184,6 +212,116 @@
             console.error('[World Info Lens] WORLD_INFO_ACTIVATED event is unavailable.');
             globalThis.toastr?.error('World Info Lens: 월드인포 이벤트를 지원하는 실리태번 버전이 필요합니다.');
         }
+    }
+    // SillyTavern does not tell extensions which keyword matched, only which entries
+    // turned on after each scan pass. So the same text is checked again here with the
+    // same rules as WorldInfoBuffer in world-info.js. Nothing is written back.
+    let liveChat = null;
+    // Declared in manifest.json: hands over the very messages the scan is about to read.
+    globalThis.worldInfoLensInterceptor = chat => { liveChat = chat; };
+
+    function createKeywordTracker(context) {
+        const MIN_ACTIVATIONS = 3;
+        const AND_ANY = 0, AND_ALL = 3;
+        const idOf = e => `${e.world}.${e.uid}`;
+        const short = (text, max) => text.length > max ? `${text.slice(0, max)}…` : text;
+        let found = new Map(), forcedIds = new Set();
+        let messages = [], extras = [], cards = {}, recursed = [], skew = 0, settings = {};
+        let worldInfo = null;
+        import('../../../world-info.js').then(m => { worldInfo = m; }).catch(e => console.warn('[World Info Lens] world-info.js', e));
+
+        function reset() {
+            found = new Map(); forcedIds = new Set(); recursed = []; skew = 0; liveChat = null;
+        }
+        async function begin() {
+            found = new Map(); recursed = []; skew = 0;
+            settings = worldInfo?.getWorldInfoSettings?.() ?? {};
+            const chat = liveChat ?? context.chat?.filter(m => !m.is_system) ?? [];
+            messages = [...chat].reverse().map((m, i) => ({
+                text: (settings.world_info_include_names === false ? `${m.mes}` : `${m.name}: ${m.mes}`).trim(),
+                where: `${m.name}의 ${i === 0 ? '마지막 메시지' : `메시지 (끝에서 ${i + 1}번째)`}`,
+            }));
+            cards = globalThis.SillyTavern.getContext().getCharacterCardFields?.() ?? {};
+            extras = [];
+            for (const [name, prompt] of Object.entries(globalThis.SillyTavern.getContext().extensionPrompts ?? {})) {
+                if (!prompt?.scan || (typeof prompt.filter === 'function' && !await prompt.filter())) continue;
+                const text = context.substituteParams(prompt.value ?? '');
+                if (text) extras.push({ text, where: name === 'QUIET_PROMPT' ? 'QR/백그라운드 지시문' : name === '2_floating_prompt' ? '작가 노트' : `삽입된 프롬프트 (${name})` });
+            }
+        }
+        function sources(entry, state) {
+            const depth = entry.scanDepth ?? (settings.world_info_depth ?? 2) + skew;
+            const list = depth > 0 ? messages.slice(0, depth) : [];
+            if (depth <= 0) return list;
+            const card = (flag, text, where) => { if (entry[flag] && text) list.push({ text, where }); };
+            card('matchPersonaDescription', cards.persona, '페르소나 설명');
+            card('matchCharacterDescription', cards.description, '캐릭터 설명');
+            card('matchCharacterPersonality', cards.personality, '캐릭터 성격');
+            card('matchCharacterDepthPrompt', cards.charDepthPrompt, '캐릭터 노트');
+            card('matchScenario', cards.scenario, '시나리오');
+            card('matchCreatorNotes', cards.creatorNotes, '제작자 노트');
+            list.push(...extras);
+            if (state !== MIN_ACTIVATIONS) list.push(...recursed);
+            return list;
+        }
+        /** Returns the matched text, or '' when the keyword is not there. */
+        function match(text, key, entry) {
+            const regex = worldInfo?.parseRegexFromString?.(key);
+            if (regex) return regex.exec(text)?.[0] ?? '';
+            const fold = t => (entry.caseSensitive ?? settings.world_info_case_sensitive) ? t : t.toLowerCase();
+            const haystack = fold(text), needle = fold(key);
+            if (!(entry.matchWholeWords ?? settings.world_info_match_whole_words) || /\s/.test(needle)) return haystack.includes(needle) ? key : '';
+            const escaped = needle.replace(/[/\-\\^$*+?.()|[\]{}]/g, '\\$&');
+            return new RegExp(`(?:^|\\W)(${escaped})(?:$|\\W)`).test(haystack) ? key : '';
+        }
+        function search(keys, list, entry, secondary) {
+            const joined = '\x01' + list.map(s => s.text).join('\n\x01');
+            const hits = [];
+            for (const raw of Array.isArray(keys) ? keys : []) {
+                const key = context.substituteParams(raw)?.trim();
+                const text = key && match(joined, key, entry);
+                if (!text) continue;
+                const regex = Boolean(worldInfo?.parseRegexFromString?.(key));
+                const place = list.find(s => match(s.text, key, entry));
+                hits.push({
+                    text: short((regex && place ? match(place.text, key, entry) : text).trim() || key, 40),
+                    where: place?.where ?? '여러 글에 걸쳐 일치', regex: regex ? short(key, 60) : '', secondary,
+                });
+            }
+            return hits;
+        }
+        async function scanned(args) {
+            try {
+                if (args?.state?.loopCount === 1) await begin();
+                const state = args.state.current;
+                const fresh = args.new?.successful ?? [];
+                for (const entry of fresh) {
+                    if (entry.constant || found.has(idOf(entry))) continue;
+                    const list = sources(entry, state);
+                    const hits = search(entry.key, list, entry, false);
+                    const logic = entry.selectiveLogic ?? AND_ANY;
+                    if (hits.length && entry.selective && (logic === AND_ANY || logic === AND_ALL)) hits.push(...search(entry.keysecondary, list, entry, true));
+                    let note = '';
+                    if (entry.decorators?.includes('@@activate')) note = '@@activate로 항상 활성';
+                    else if (forcedIds.has(idOf(entry))) note = '벡터 검색·다른 확장이 활성화';
+                    else if (args.timedEffects?.isEffectActive?.('sticky', entry)) note = '이전 활성화가 유지되는 중 (Sticky)';
+                    // These turn an entry on without looking at its keywords.
+                    found.set(idOf(entry), note ? { hits: [], note } : { hits, note: hits.length ? '' : '키워드를 확인하지 못함' });
+                }
+                // Text and depth that only the next pass will read.
+                if (args.state.next) {
+                    recursed.push(...fresh.filter(e => !e.preventRecursion && e.content).map(e => ({ text: e.content, where: `다른 항목 ‘${short(String(e.comment || e.key?.[0] || `#${e.uid}`), 30)}’의 내용` })));
+                    if (args.state.next === MIN_ACTIVATIONS) skew++;
+                }
+            } catch (e) {
+                console.warn('[World Info Lens] keyword check failed', e);
+            }
+        }
+        return {
+            reset, scanned,
+            forced: list => { for (const e of Array.isArray(list) ? list : []) forcedIds.add(idOf(e)); },
+            explain: e => e.constant ? undefined : found.get(idOf(e)) ?? { hits: [], note: '키워드를 확인하지 못함' },
+        };
     }
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot, { once: true });
     else boot();
